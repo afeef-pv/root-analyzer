@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import html
 import math
+import os
 import re
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
+from xml.etree import ElementTree
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -20,6 +25,14 @@ else:
     CAMEL_IMPORT_ERROR = None
 
 APP_VERSION = "1.0.0"
+APP_DIR = Path(__file__).resolve().parent
+LEXICON_DB_CANDIDATES = (
+    Path(os.environ["LEXICON_DB_PATH"]).expanduser()
+    if os.environ.get("LEXICON_DB_PATH")
+    else None,
+    APP_DIR.parent / "lexicon.sqlite",
+    APP_DIR.parent.parent / "lexicon.sqlite",
+)
 ARABIC_LETTERS_RE = re.compile(r"[\u0600-\u06FF]")
 DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]")
 TATWEEL = "\u0640"
@@ -193,6 +206,51 @@ def choose_pattern(analysis: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def compact_text(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def xml_to_explanation(xml: Optional[str]) -> Optional[str]:
+    if not xml:
+        return None
+
+    try:
+        root = ElementTree.fromstring(xml)
+        text = "".join(root.itertext())
+    except ElementTree.ParseError:
+        text = re.sub(r"<[^>]+>", " ", xml)
+
+    return compact_text(html.unescape(text))
+
+
+def resolve_lexicon_db_path() -> Path:
+    for candidate in LEXICON_DB_CANDIDATES:
+        if candidate and candidate.exists():
+            return candidate
+    searched = ", ".join(str(path) for path in LEXICON_DB_CANDIDATES if path)
+    raise FileNotFoundError(f"lexicon.sqlite not found; searched: {searched}")
+
+
+class LexiconRepository:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    def lookup_root(self, root: str) -> list[dict[str, Any]]:
+        with sqlite3.connect(self.db_path) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                "select * from entry e where root = ? order by nodenum asc, id asc",
+                (root,),
+            ).fetchall()
+
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            entry = dict(row)
+            entry["explanation"] = xml_to_explanation(entry.get("xml"))
+            entries.append(entry)
+        return entries
+
+
 class ArabicRootEngine:
     def __init__(self) -> None:
         if CAMEL_IMPORT_ERROR is not None:
@@ -336,11 +394,13 @@ app = FastAPI(
 
 engine: ArabicRootEngine | None = None
 startup_error: str | None = None
+lexicon: LexiconRepository | None = None
+lexicon_error: str | None = None
 
 
 @app.on_event("startup")
 def startup() -> None:
-    global engine, startup_error
+    global engine, startup_error, lexicon, lexicon_error
     try:
         engine = ArabicRootEngine()
         startup_error = None
@@ -348,15 +408,25 @@ def startup() -> None:
         engine = None
         startup_error = str(exc)
 
+    try:
+        lexicon = LexiconRepository(resolve_lexicon_db_path())
+        lexicon_error = None
+    except Exception as exc:
+        lexicon = None
+        lexicon_error = str(exc)
+
 
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {
-        "ok": engine is not None,
+        "ok": engine is not None and lexicon is not None,
         "service": "arabic-root-analyzer",
         "version": APP_VERSION,
         "camelLoaded": engine is not None,
         "startupError": startup_error,
+        "lexiconLoaded": lexicon is not None,
+        "lexiconPath": str(lexicon.db_path) if lexicon else None,
+        "lexiconError": lexicon_error,
         "featureCount": len(engine.features) if engine else 0,
     }
 
@@ -373,3 +443,27 @@ def analyze_roots(request: BatchRootRequest) -> dict[str, Any]:
     if engine is None:
         raise HTTPException(status_code=503, detail=f"Analyzer not ready: {startup_error}")
     return engine.analyze_batch(request)
+
+
+@app.post("/lexicon")
+def lookup_lexicon(request: RootRequest) -> dict[str, Any]:
+    if engine is None:
+        raise HTTPException(status_code=503, detail=f"Analyzer not ready: {startup_error}")
+    if lexicon is None:
+        raise HTTPException(status_code=503, detail=f"Lexicon not ready: {lexicon_error}")
+
+    analysis = engine.analyze(request)
+    root = analysis.get("root")
+    entries = lexicon.lookup_root(root) if root else []
+
+    return {
+        "input": analysis["input"],
+        "normalized": analysis["normalized"],
+        "root": root,
+        "analysis": analysis,
+        "lexicon": {
+            "count": len(entries),
+            "entries": entries,
+        },
+        "warnings": analysis["warnings"],
+    }

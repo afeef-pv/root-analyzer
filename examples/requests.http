@@ -1,11 +1,8 @@
-### Health via Node
-GET http://localhost:3105/health
-
-### UI
-GET http://localhost:3105
+### Health
+GET http://localhost:8001/health
 
 ### Analyze one word
-POST http://localhost:3105/api/root
+POST http://localhost:8001/analyze/root
 Content-Type: application/json
 
 {
@@ -13,8 +10,16 @@ Content-Type: application/json
   "context": "إن الله يحب المستغفرين بالأسحار"
 }
 
+### Lexicon lookup
+POST http://localhost:8001/lexicon
+Content-Type: application/json
+
+{
+  "word": "مصنوع"
+}
+
 ### Batch
-POST http://localhost:3105/api/roots
+POST http://localhost:8001/analyze/roots
 Content-Type: application/json
 
 {
