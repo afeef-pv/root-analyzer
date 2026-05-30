@@ -1,0 +1,22 @@
+### Health via Node
+GET http://localhost:3105/health
+
+### UI
+GET http://localhost:3105
+
+### Analyze one word
+POST http://localhost:3105/api/root
+Content-Type: application/json
+
+{
+  "word": "المستغفرين",
+  "context": "إن الله يحب المستغفرين بالأسحار"
+}
+
+### Batch
+POST http://localhost:3105/api/roots
+Content-Type: application/json
+
+{
+  "words": ["استغفار", "كاتب", "مدارس", "قال", "دحرج", "تلفاز"]
+}

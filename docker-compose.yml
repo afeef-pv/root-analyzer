@@ -1,0 +1,27 @@
+services:
+  analyzer:
+    build:
+      context: ./analyzer
+    container_name: arabic-root-analyzer
+    environment:
+      - CAMELTOOLS_DATA=/opt/camel_tools_data
+    ports:
+      - "8001:8005"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/health').read()"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ./api
+    container_name: arabic-root-api
+    environment:
+      - PORT=3105
+      - ANALYZER_URL=http://analyzer:8005
+    depends_on:
+      analyzer:
+        condition: service_healthy
+    ports:
+      - "3105:3105"
