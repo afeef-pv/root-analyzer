@@ -147,6 +147,17 @@ def clean_feature(value: Any) -> Optional[str]:
     return text
 
 
+def canonicalize_root(root: str) -> str:
+    """Collapse geminate triliteral roots to the lexicon's two-letter form.
+
+    CAMeL returns roots like ``خصص`` for verbs such as ``خصّ``; the lexicon stores
+    the same root as ``خص``.
+    """
+    if len(root) == 3 and root[1] == root[2]:
+        return root[:2]
+    return root
+
+
 def clean_root(value: Any) -> Optional[str]:
     root = clean_feature(value)
     if not root:
@@ -154,7 +165,7 @@ def clean_root(value: Any) -> Optional[str]:
     compact = re.sub(r"[\s_+\-./]+", "", root)
     if compact.lower() in NO_ROOT_VALUES:
         return None
-    return compact
+    return canonicalize_root(compact)
 
 
 def is_probably_backoff(analysis: dict[str, Any]) -> bool:
@@ -236,12 +247,21 @@ class LexiconRepository:
         self.db_path = db_path
 
     def lookup_root(self, root: str) -> list[dict[str, Any]]:
+        canonical = canonicalize_root(root)
+        roots_to_try = [root] if canonical == root else [canonical, root]
+
         with sqlite3.connect(self.db_path) as connection:
             connection.row_factory = sqlite3.Row
-            rows = connection.execute(
-                "select * from entry e where root = ? order by nodenum asc, id asc",
-                (root,),
-            ).fetchall()
+            rows: list[sqlite3.Row] = []
+            seen_ids: set[int] = set()
+            for lookup_root in roots_to_try:
+                for row in connection.execute(
+                    "select * from entry e where root = ? order by nodenum asc, id asc",
+                    (lookup_root,),
+                ):
+                    if row["id"] not in seen_ids:
+                        seen_ids.add(row["id"])
+                        rows.append(row)
 
         entries: list[dict[str, Any]] = []
         for row in rows:
