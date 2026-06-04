@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -50,6 +51,20 @@ LIGHT_NORMALIZE_MAP = str.maketrans(
         "ی": "ي",
     }
 )
+MATCH_NORMALIZE_MAP = str.maketrans(
+    {
+        "ٱ": "ا",
+        "ى": "ي",
+        "ة": "ه",
+    }
+)
+NON_ARABIC_RE = re.compile(r"[^\u0600-\u06FF]+")
+ROOT_PLACEHOLDER = "#"
+ROOT_PLACEHOLDER_LETTERS = {
+    "initial": ("و", "ي", "ا", "أ"),
+    "medial": ("و", "ي", "ا", "أ", "ى"),
+    "final": ("ى", "و", "ي", "ا", "أ"),
+}
 
 NO_ROOT_VALUES = {
     "",
@@ -134,8 +149,24 @@ class Candidate:
         }
 
 
+@dataclass(frozen=True)
+class LexiconLookupResult:
+    root: Optional[str]
+    raw_root: Optional[str]
+    entries: list[dict[str, Any]]
+    searched_roots: list[str]
+    alternative_roots: list[dict[str, Any]]
+
+
 def light_normalize(word: str) -> str:
     return DIACRITICS_RE.sub("", word.strip()).translate(LIGHT_NORMALIZE_MAP)
+
+
+def match_normalize(value: Any) -> str:
+    if value is None:
+        return ""
+    text = light_normalize(str(value)).translate(MATCH_NORMALIZE_MAP)
+    return NON_ARABIC_RE.sub("", text)
 
 
 def clean_feature(value: Any) -> Optional[str]:
@@ -166,6 +197,39 @@ def clean_root(value: Any) -> Optional[str]:
     if compact.lower() in NO_ROOT_VALUES:
         return None
     return canonicalize_root(compact)
+
+
+def unique_in_order(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for value in values:
+        if value and value not in seen:
+            seen.add(value)
+            unique.append(value)
+    return unique
+
+
+def placeholder_letters(index: int, root_length: int) -> tuple[str, ...]:
+    if index == 0:
+        return ROOT_PLACEHOLDER_LETTERS["initial"]
+    if index == root_length - 1:
+        return ROOT_PLACEHOLDER_LETTERS["final"]
+    return ROOT_PLACEHOLDER_LETTERS["medial"]
+
+
+def expand_root_placeholders(root: str) -> list[str]:
+    """Expand CAMeL's weak/hamzated radical placeholder to lexicon spellings."""
+    canonical = canonicalize_root(root)
+    if ROOT_PLACEHOLDER not in canonical:
+        return unique_in_order([canonical, root])
+
+    variants = [""]
+    root_length = len(canonical)
+    for index, char in enumerate(canonical):
+        replacements = placeholder_letters(index, root_length) if char == ROOT_PLACEHOLDER else (char,)
+        variants = [prefix + replacement for prefix in variants for replacement in replacements]
+
+    return unique_in_order([canonicalize_root(variant) for variant in variants])
 
 
 def is_probably_backoff(analysis: dict[str, Any]) -> bool:
@@ -247,28 +311,221 @@ class LexiconRepository:
         self.db_path = db_path
 
     def lookup_root(self, root: str) -> list[dict[str, Any]]:
-        canonical = canonicalize_root(root)
-        roots_to_try = [root] if canonical == root else [canonical, root]
+        return self.lookup_root_with_resolution(root).entries
 
-        with sqlite3.connect(self.db_path) as connection:
+    def lookup_root_with_resolution(self, root: str, forms: list[str] | None = None) -> LexiconLookupResult:
+        roots_to_search = expand_root_placeholders(root)
+        rows_by_root = self._fetch_entries_by_roots(roots_to_search)
+        normalized_forms = self._normalize_forms(forms or [])
+        ranked_roots = self._rank_roots(
+            {
+                lookup_root: {
+                    "baseScore": 0.0,
+                    "sourceRoot": root,
+                    "forms": normalized_forms,
+                }
+                for lookup_root in roots_to_search
+            },
+            rows_by_root,
+        )
+        if not ranked_roots:
+            return LexiconLookupResult(
+                root=None,
+                raw_root=root,
+                entries=[],
+                searched_roots=roots_to_search,
+                alternative_roots=[],
+            )
+
+        best_root = ranked_roots[0]["root"]
+        return LexiconLookupResult(
+            root=best_root,
+            raw_root=root if best_root != root else None,
+            entries=rows_by_root[best_root],
+            searched_roots=roots_to_search,
+            alternative_roots=ranked_roots[:8],
+        )
+
+    def lookup_analysis(self, analysis: dict[str, Any]) -> LexiconLookupResult:
+        raw_root = clean_root(analysis.get("root"))
+        root_options: dict[str, dict[str, Any]] = {}
+        request_forms = self._analysis_forms(analysis)
+        candidates = analysis.get("candidates") or []
+
+        if not candidates and raw_root:
+            candidates = [
+                {
+                    "root": raw_root,
+                    "score": analysis.get("confidence", 0.0),
+                    "lemma": analysis.get("lemma"),
+                    "pattern": analysis.get("pattern"),
+                    "pos": analysis.get("pos"),
+                }
+            ]
+
+        for index, candidate in enumerate(candidates[:20]):
+            source_root = clean_root(candidate.get("root"))
+            if not source_root:
+                continue
+
+            forms = set(request_forms)
+            forms.update(self._candidate_forms(candidate))
+            candidate_score_value = self._safe_float(candidate.get("score"))
+            if index == 0:
+                candidate_score_value += 0.02
+            pos = str(candidate.get("pos") or "").lower()
+            if pos == "verb":
+                candidate_score_value += 0.18
+            elif pos.startswith("verb"):
+                candidate_score_value += 0.02
+            if ROOT_PLACEHOLDER in source_root:
+                candidate_score_value += 0.08
+
+            for lookup_root in expand_root_placeholders(source_root):
+                current = root_options.get(lookup_root)
+                if current is None:
+                    root_options[lookup_root] = {
+                        "baseScore": candidate_score_value,
+                        "sourceRoot": source_root,
+                        "forms": set(forms),
+                    }
+                else:
+                    if candidate_score_value > current["baseScore"]:
+                        current["baseScore"] = candidate_score_value
+                        current["sourceRoot"] = source_root
+                        current["forms"] = set(forms)
+                    elif math.isclose(candidate_score_value, current["baseScore"], abs_tol=0.0001):
+                        current["forms"].update(forms)
+
+        roots_to_search = list(root_options)
+        rows_by_root = self._fetch_entries_by_roots(roots_to_search)
+        ranked_roots = self._rank_roots(root_options, rows_by_root)
+        if not ranked_roots:
+            return LexiconLookupResult(
+                root=None,
+                raw_root=raw_root,
+                entries=[],
+                searched_roots=roots_to_search,
+                alternative_roots=[],
+            )
+
+        best_root = ranked_roots[0]["root"]
+        return LexiconLookupResult(
+            root=best_root,
+            raw_root=raw_root if raw_root != best_root else None,
+            entries=rows_by_root[best_root],
+            searched_roots=roots_to_search,
+            alternative_roots=ranked_roots[:8],
+        )
+
+    def _fetch_entries_by_roots(self, roots: list[str]) -> dict[str, list[dict[str, Any]]]:
+        rows_by_root = {root: [] for root in roots}
+        if not roots:
+            return rows_by_root
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
             connection.row_factory = sqlite3.Row
-            rows: list[sqlite3.Row] = []
             seen_ids: set[int] = set()
-            for lookup_root in roots_to_try:
+            for lookup_root in roots:
                 for row in connection.execute(
                     "select * from entry e where root = ? order by nodenum asc, id asc",
                     (lookup_root,),
                 ):
-                    if row["id"] not in seen_ids:
-                        seen_ids.add(row["id"])
-                        rows.append(row)
+                    if row["id"] in seen_ids:
+                        continue
+                    seen_ids.add(row["id"])
+                    entry = dict(row)
+                    entry["explanation"] = xml_to_explanation(entry.get("xml"))
+                    rows_by_root[lookup_root].append(entry)
 
-        entries: list[dict[str, Any]] = []
-        for row in rows:
-            entry = dict(row)
-            entry["explanation"] = xml_to_explanation(entry.get("xml"))
-            entries.append(entry)
-        return entries
+        return rows_by_root
+
+    def _rank_roots(
+        self,
+        root_options: dict[str, dict[str, Any]],
+        rows_by_root: dict[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        ranked: list[dict[str, Any]] = []
+        for lookup_root, option in root_options.items():
+            entries = rows_by_root.get(lookup_root, [])
+            if not entries:
+                continue
+            forms = option.get("forms", set())
+            score = float(option.get("baseScore", 0.0)) + self._lexicon_evidence_score(
+                lookup_root,
+                entries,
+                forms,
+            )
+            ranked.append(
+                {
+                    "root": lookup_root,
+                    "sourceRoot": option.get("sourceRoot"),
+                    "entryCount": len(entries),
+                    "score": round(score, 4),
+                }
+            )
+
+        ranked.sort(key=lambda item: (item["score"], item["entryCount"]), reverse=True)
+        return ranked
+
+    def _lexicon_evidence_score(
+        self,
+        root: str,
+        entries: list[dict[str, Any]],
+        forms: set[str],
+    ) -> float:
+        count_boost = min(0.24, 0.07 * math.log1p(len(entries)))
+        form_boost = self._entry_form_match_score(entries, forms)
+        root_boost = 0.06 if match_normalize(root) in forms else 0.0
+        return count_boost + form_boost + root_boost
+
+    def _entry_form_match_score(self, entries: list[dict[str, Any]], forms: set[str]) -> float:
+        best = 0.0
+        cleaned_forms = {form for form in forms if len(form) >= 2}
+        for entry in entries:
+            entry_forms = {
+                match_normalize(entry.get("word")),
+                match_normalize(entry.get("headword")),
+                match_normalize(entry.get("bareword")),
+            }
+            for form in cleaned_forms:
+                for entry_form in entry_forms:
+                    if not entry_form:
+                        continue
+                    if form == entry_form:
+                        best = max(best, 0.16)
+                    elif entry_form.startswith(form) or form.startswith(entry_form):
+                        best = max(best, 0.14)
+                    elif len(form) >= 3 and (form in entry_form or entry_form in form):
+                        best = max(best, 0.08)
+        return best
+
+    def _analysis_forms(self, analysis: dict[str, Any]) -> set[str]:
+        return self._normalize_forms(
+            [
+                analysis.get("input"),
+                analysis.get("normalized"),
+            ]
+        )
+
+    def _candidate_forms(self, candidate: dict[str, Any]) -> set[str]:
+        return self._normalize_forms(
+            [
+                candidate.get("lemma"),
+                candidate.get("diac"),
+                candidate.get("stem"),
+            ]
+        )
+
+    def _normalize_forms(self, values: list[Any]) -> set[str]:
+        return {normalized for value in values if (normalized := match_normalize(value))}
+
+    @staticmethod
+    def _safe_float(value: Any) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
 
 
 class ArabicRootEngine:
@@ -472,17 +729,36 @@ def lookup_lexicon(request: RootRequest) -> dict[str, Any]:
     if lexicon is None:
         raise HTTPException(status_code=503, detail=f"Lexicon not ready: {lexicon_error}")
 
-    analysis = engine.analyze(request)
-    root = analysis.get("root")
-    entries = lexicon.lookup_root(root) if root else []
+    analysis_request = request
+    if not request.options.returnCandidates:
+        analysis_request = request.model_copy(
+            update={
+                "options": AnalyzeOptions(
+                    returnCandidates=True,
+                    strict=request.options.strict,
+                )
+            }
+        )
+
+    analysis = engine.analyze(analysis_request)
+    lookup = lexicon.lookup_analysis(analysis)
+    root = lookup.root or analysis.get("root")
+    entries = lookup.entries
+    if lookup.root and lookup.root != analysis.get("root"):
+        analysis = {**analysis, "rawRoot": analysis.get("root"), "root": lookup.root}
+    if not request.options.returnCandidates:
+        analysis = {**analysis, "candidates": []}
 
     return {
         "input": analysis["input"],
         "normalized": analysis["normalized"],
         "root": root,
+        "rawRoot": lookup.raw_root,
         "analysis": analysis,
         "lexicon": {
             "count": len(entries),
+            "searchedRoots": lookup.searched_roots,
+            "alternativeRoots": lookup.alternative_roots,
             "entries": entries,
         },
         "warnings": analysis["warnings"],
